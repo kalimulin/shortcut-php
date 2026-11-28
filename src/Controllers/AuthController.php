@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Controllers;
 
+use App\Http\CookieAuth;
 use App\Config;
 use App\Http\ApiException;
 use App\Http\Request;
@@ -85,6 +86,7 @@ final class AuthController
         // Если верификация email отключена в конфигурации
         if (!$isVerificationRequired) {
             $token = $this->issueToken($userId, $login, 'user');
+            $this->sendTokenCookie($token);
             Response::json([
                 'accessToken' => $token,
                 'user' => [
@@ -178,6 +180,7 @@ final class AuthController
         $user = $this->userRepo->findById($userId);
         $role = is_array($user) ? (string) ($user['role'] ?? 'user') : 'user';
         $authToken = $this->issueToken($userId, $verifiedEmail, $role);
+        $this->sendTokenCookie($authToken);
 
         Response::json([
             'accessToken' => $authToken,
@@ -299,6 +302,7 @@ final class AuthController
         }
 
         $token = $this->issueToken((string) $user['id'], (string) $user['login'], (string) $user['role']);
+        $this->sendTokenCookie($token);
         Response::json([
             'accessToken' => $token,
             'user' => [
@@ -485,6 +489,7 @@ final class AuthController
         $user = $this->userRepo->findById($userId);
         $role = is_array($user) ? (string) ($user['role'] ?? 'user') : 'user';
         $authToken = $this->issueToken($userId, $verifiedEmail, $role);
+        $this->sendTokenCookie($authToken);
 
         Response::json([
             'ok' => true,
@@ -501,6 +506,13 @@ final class AuthController
         ]);
     }
 
+    private function tokenTtl(): int
+    {
+        return $this->config !== null
+            ? $this->config->getInt('JWT_TTL_SECONDS', 604800)
+            : 604800;
+    }
+
     private function issueToken(string $userId, string $login, string $role): string
     {
         return $this->jwt->encode([
@@ -509,5 +521,16 @@ final class AuthController
             'login' => $login,
             'role' => $role,
         ]);
+    }
+
+    private function sendTokenCookie(string $token): void
+    {
+        CookieAuth::set($token, $this->tokenTtl());
+    }
+
+    public function logout(Request $request): never
+    {
+        CookieAuth::clear();
+        Response::json(['ok' => true]);
     }
 }

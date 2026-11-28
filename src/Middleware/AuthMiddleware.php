@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace App\Middleware;
 
+use App\Http\CookieAuth;
 use App\Http\ApiException;
 use App\Http\Request;
 use App\Services\JwtService;
@@ -18,6 +19,9 @@ final class AuthMiddleware
     {
         return function (Request $request): void {
             $token = $request->bearerToken();
+            if ($token === null) {
+                $token = CookieAuth::getFromRequest($request);
+            }
             if ($token === null) {
                 throw ApiException::unauthorized('Токен авторизации отсутствует');
             }

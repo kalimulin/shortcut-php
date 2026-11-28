@@ -155,6 +155,7 @@ try {
     $router->add('POST', '/auth/forgot-password', [$authCtrl, 'forgotPassword'], $loginRl);
     $router->add('POST', '/auth/reset-password', [$authCtrl, 'resetPassword'], $loginRl);
     $router->add('POST', '/auth/login', [$authCtrl, 'login'], $loginRl);
+    $router->add('POST', '/auth/logout', [$authCtrl, 'logout']);
     $router->add('PATCH', '/auth/password', [$authCtrl, 'changePassword'], $requireAuth);
     $router->add('GET', '/profile', [$profileCtrl, 'get'], $requireAuth);
     $router->add('GET', '/profile/limits', [$profileCtrl, 'getLimits'], $requireAuth);
