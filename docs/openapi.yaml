@@ -1,0 +1,1809 @@
+openapi: 3.0.3
+info:
+  title: Shortcut API (omni.рус)
+  version: "1.0.0"
+  description: >
+    REST API сервиса коротких ссылок. Все маршруты доступны под префиксом `/api`
+    (например, `/api/auth/login`, `/api/shortcuts`). Формат обмена — JSON
+    (`application/json`), если в описании ручки не указано иное.
+
+    ## Аутентификация
+    Большинство защищённых маршрутов принимает JWT-токен одним из двух способов:
+    1. Заголовок `Authorization: Bearer <token>` (предпочтительно).
+    2. Cookie `omni_access_token` (устанавливается при логине/верификации).
+
+    Админские ручки (`/api/blacklist`, `/api/whitelist`, `/api/rf-banned/*` и блокировка ссылок)
+    дополнительно требуют роль `admin` в JWT.
+
+    ## Ошибки
+    Все ошибки возвращаются в едином формате:
+    ```json
+    { "error": { "code": "VALIDATION_ERROR", "message": "...", "details": {} } }
+    ```
+    Возможные HTTP-статусы: `400` (валидация), `401` (нет токена), `403` (нет прав / лимит),
+    `404` (не найдено), `409` (конфликт), `422` (URL заблокирован/невалиден), `429` (rate limit),
+    `500` (внутренняя ошибка; текст зависит от `APP_DEBUG`).
+
+    ## Публичные (гостевые) ручки
+    Создание короткой ссылки без аккаунта, проверка URL, QR и обратная связь доступны
+    без авторизации и имеют собственные rate limit'ы.
+  contact:
+    name: Поддержка
+    email: support@omni.рус
+  license:
+    name: Proprietary
+
+servers:
+  - url: /
+    description: Локальный/боевой сервер (пути ниже указаны относительно корня, API живёт под /api)
+
+tags:
+  - name: System
+    description: "Служебные ручки — информация о сервисе и cron-задачи."
+  - name: Auth
+    description: Регистрация, верификация email, вход/выход, смена и восстановление пароля.
+  - name: Profile
+    description: Профиль текущего пользователя и лимиты тарифа.
+  - name: Public
+    description: Гостевые ручки без авторизации (создание ссылки, проверка URL, QR, обратная связь).
+  - name: Shortcuts
+    description: Управление короткими ссылками авторизованного пользователя.
+  - name: Tags
+    description: Список тегов пользователя (по ссылкам).
+  - name: Campaigns
+    description: Кампании (группы ссылок) и привязка ссылок к кампаниям.
+  - name: Stats
+    description: Статистика переходов и экспорт отчётов (CSV/XLSX).
+  - name: UrlCheck
+    description: Проверка URL на безопасность (используется фронтендом перед созданием ссылки).
+  - name: Blacklist
+    description: Чёрный список доменов (модерация, admin).
+  - name: Whitelist
+    description: Белый список доменов/шаблонов (admin).
+  - name: RfBanned
+    description: Реестр запрещённых ресурсов РФ (admin).
+  - name: Feedback
+    description: Обратная связь (письмо в поддержку).
+  - name: Web
+    description: Публичный web-редирект коротких ссылок (не JSON).
+
+security:
+  - bearerAuth: []
+  - cookieAuth: []
+
+paths:
+  # ─────────────────────────── System ───────────────────────────
+  /api/info:
+    get:
+      tags: [System]
+      summary: Информация о сервисе
+      description: Версия, статус и состояние БД. Публичная ручка, не требует авторизации.
+      security: []
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Info"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /api/cron/cleanup:
+    get:
+      tags: [System]
+      summary: Очистка БД (cron)
+      description: >
+        Удаляет истёкшие/неактивные ссылки и подчищает связанные данные.
+        Доступ: секретный ключ `key` (query) / заголовок `X-Cron-Key` (значение из `CRON_SECRET_KEY`),
+        либо JWT администратора, либо локальный вызов (если секрет не задан).
+      parameters:
+        - $ref: "#/components/parameters/CronKeyQuery"
+        - name: dryRun
+          in: query
+          schema: { type: boolean, default: false }
+          description: "Тестовый прогон без фактического удаления."
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  message: { type: string }
+                  result: { type: object, additionalProperties: true }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [System]
+      summary: Очистка БД (cron, POST)
+      description: Аналог GET `/api/cron/cleanup`.
+      parameters:
+        - $ref: "#/components/parameters/CronKeyQuery"
+        - name: dryRun
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  message: { type: string }
+                  result: { type: object, additionalProperties: true }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/cron/security-sync:
+    get:
+      tags: [System]
+      summary: Синхронизация безопасности ссылок (cron)
+      description: >
+        Синхронизирует реестр РФ, чистит кэш проверок и сканирует активные ссылки.
+        Доступ — как у `/api/cron/cleanup`.
+      parameters:
+        - $ref: "#/components/parameters/CronKeyQuery"
+        - name: syncRf
+          in: query
+          schema: { type: boolean, default: true }
+        - name: pruneCache
+          in: query
+          schema: { type: boolean, default: true }
+        - name: scanLinks
+          in: query
+          schema: { type: boolean, default: true }
+        - name: mirrorUrl
+          in: query
+          schema: { type: string }
+        - name: scanLimit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  message: { type: string }
+                  result:
+                    type: object
+                    properties:
+                      timestamp: { type: string, format: date-time }
+                      rfRegistrySync: { type: object, additionalProperties: true }
+                      cachePruned: { type: object, additionalProperties: true }
+                      linkScan: { type: object, additionalProperties: true }
+                      durationSeconds: { type: number }
+        "403": { $ref: "#/components/responses/Forbidden" }
+    post:
+      tags: [System]
+      summary: Синхронизация безопасности ссылок (cron, POST)
+      description: Аналог GET `/api/cron/security-sync`.
+      parameters:
+        - $ref: "#/components/parameters/CronKeyQuery"
+        - name: syncRf
+          in: query
+          schema: { type: boolean, default: true }
+        - name: pruneCache
+          in: query
+          schema: { type: boolean, default: true }
+        - name: scanLinks
+          in: query
+          schema: { type: boolean, default: true }
+        - name: mirrorUrl
+          in: query
+          schema: { type: string }
+        - name: scanLimit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 500, default: 100 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  message: { type: string }
+                  result: { type: object, additionalProperties: true }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  # ─────────────────────────── Auth ───────────────────────────
+  /api/auth/register:
+    post:
+      tags: [Auth]
+      summary: Регистрация по email
+      description: >
+        Создаёт аккаунт и отправляет 6-значный код подтверждения на email.
+        Если `EMAIL_VERIFICATION_REQUIRED=false` — сразу возвращает `accessToken`.
+        Тело — JSON; дополнительные «honeypot»-поля (если включены) должны быть пустыми.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [login, password]
+              properties:
+                login:
+                  type: string
+                  format: email
+                  description: "Email (можно также `email` или `username`)."
+                  example: user@example.com
+                password:
+                  type: string
+                  format: password
+                  minLength: 6
+                  example: secret123
+              additionalProperties: true
+      responses:
+        "201":
+          description: Код отправлен (или токен выдан, если верификация отключена)
+          content:
+            application/json:
+              oneOf:
+                - $ref: "#/components/schemas/VerificationRequired"
+                - $ref: "#/components/schemas/AuthToken"
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/auth/verify-email:
+    post:
+      tags: [Auth]
+      summary: Подтверждение email
+      description: >
+        Проверяет код из письма (по `email`+`code` либо одноразовому `token`) и выдаёт JWT.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                email: { type: string, format: email }
+                code: { type: string, example: "123456" }
+                token: { type: string, description: "Одноразовый токен из письма (альтернатива email+code)." }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthToken" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /api/auth/resend-verification:
+    post:
+      tags: [Auth]
+      summary: Повторная отправка кода подтверждения
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+                login: { type: string, format: email, description: "Псевдоним поля email." }
+      responses:
+        "200":
+          description: OK (для безопасности не раскрывает, существует ли аккаунт)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  message: { type: string }
+                  expiresInSeconds: { type: integer, example: 1800 }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/auth/login:
+    post:
+      tags: [Auth]
+      summary: Вход
+      description: Возвращает JWT (в теле и в cookie `omni_access_token`).
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [login, password]
+              properties:
+                login:
+                  type: string
+                  description: "Email (принимается также `username` или `email`)."
+                  example: user@example.com
+                password: { type: string, format: password }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthToken" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Выход
+      description: Очищает cookie `omni_access_token`.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { ok: { type: boolean, example: true } } }
+
+  /api/auth/password:
+    patch:
+      tags: [Auth]
+      summary: Смена пароля
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [oldPassword, newPassword]
+              properties:
+                oldPassword: { type: string, format: password }
+                newPassword: { type: string, format: password, minLength: 6 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { ok: { type: boolean, example: true } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Запрос кода восстановления пароля
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+                login: { type: string, format: email }
+      responses:
+        "200":
+          description: OK (не раскрывает существование аккаунта)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  message: { type: string }
+                  expiresInSeconds: { type: integer, example: 1800 }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Сброс пароля по коду/токену
+      description: После успешного сброса email помечается подтверждённым и выдаётся JWT.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [newPassword]
+              properties:
+                email: { type: string, format: email }
+                login: { type: string, format: email }
+                code: { type: string, example: "123456" }
+                token: { type: string, description: "Одноразовый токен из письма." }
+                newPassword: { type: string, format: password, minLength: 6 }
+                password: { type: string, format: password, description: "Псевдоним newPassword." }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/AuthToken" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─────────────────────────── Profile ───────────────────────────
+  /api/profile:
+    get:
+      tags: [Profile]
+      summary: Профиль текущего пользователя
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Profile" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Profile]
+      summary: Обновить профиль
+      description: "Частичное обновление: `firstName`, `lastName`, `phone`, `email` (contact_email), `position`, `settings` (JSON-объект)."
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                firstName: { type: string, maxLength: 120 }
+                lastName: { type: string, maxLength: 120 }
+                phone: { type: string, maxLength: 64 }
+                email: { type: string, format: email, maxLength: 255, description: "Контактный email (contact_email)." }
+                position: { type: string, maxLength: 150 }
+                settings: { type: object, description: "Произвольный JSON настроек (null — очистить)." }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Profile" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    delete:
+      tags: [Profile]
+      summary: Удалить аккаунт
+      description: Удаляет учётную запись и прекращает обработку персональных данных.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                keepShortcuts:
+                  type: boolean
+                  default: false
+                  description: "Оставить созданные ссылки (без привязки к пользователю)."
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: success }
+                  message: { type: string }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/profile/limits:
+    get:
+      tags: [Profile]
+      summary: Лимиты текущего пользователя
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Limits" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/user/limits:
+    get:
+      tags: [Profile]
+      summary: Лимиты текущего пользователя (алиас)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Limits" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # ─────────────────────────── Public ───────────────────────────
+  /api/public/shortcuts:
+    post:
+      tags: [Public]
+      summary: Создать гостевую короткую ссылку (без аккаунта)
+      description: >
+        Создаёт ссылку с авто-кодом (`compression=full`), TTL из `PUBLIC_SHORTCUT_TTL_HOURS` (по умолчанию 48 ч).
+        Гостевые ссылки можно «привязать» к аккаунту через `POST /api/shortcuts/{code}/claim`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, format: uri, description: "Исходный URL (http/https)." }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/GuestShortcut" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/public/url-check:
+    post:
+      tags: [Public, UrlCheck]
+      summary: Проверить URL на безопасность (гостевая)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, format: uri }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UrlCheckResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /api/public/qr/{code}:
+    get:
+      tags: [Public]
+      summary: Метаданные QR-кода для короткой ссылки
+      description: Возвращает URL кода и ссылку на SVG-изображение QR.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/CodePath"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/QrMeta" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/public/qr/{code}/image:
+    get:
+      tags: [Public]
+      summary: SVG QR-кода
+      description: Возвращает изображение QR в формате SVG (`image/svg+xml`), кэшируется на сутки.
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/CodePath"
+      responses:
+        "200":
+          description: SVG image
+          content:
+            image/svg+xml:
+              schema:
+                type: string
+                format: binary
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/feedback:
+    post:
+      tags: [Feedback]
+      summary: Отправить обращение в поддержку
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FeedbackInput" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  message: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  /api/public/feedback:
+    post:
+      tags: [Feedback]
+      summary: Отправить обращение в поддержку (алиас)
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/FeedbackInput" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  ok: { type: boolean, example: true }
+                  message: { type: string }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "429": { $ref: "#/components/responses/TooManyRequests" }
+
+  # ─────────────────────────── Shortcuts ───────────────────────────
+  /api/shortcuts:
+    get:
+      tags: [Shortcuts]
+      summary: Список ссылок пользователя
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - name: campaignId
+          in: query
+          schema: { type: string }
+          description: "Фильтр по кампании (алиас `campaign_id`)."
+        - name: campaign_id
+          in: query
+          schema: { type: string }
+        - name: status
+          in: query
+          schema: { type: string, enum: [active, inactive, blocked] }
+        - name: tag
+          in: query
+          schema: { type: string }
+        - name: q
+          in: query
+          schema: { type: string, description: "Поиск по названию/коду/URL." }
+        - name: showHidden
+          in: query
+          schema: { type: boolean, default: true }
+        - name: hiddenOnly
+          in: query
+          schema: { type: boolean, default: false }
+        - name: sort
+          in: query
+          schema: { type: string, default: createdAt }
+        - name: order
+          in: query
+          schema: { type: string, enum: [asc, desc], default: desc }
+        - name: createdAfter
+          in: query
+          schema: { type: string, format: date-time }
+        - name: createdBefore
+          in: query
+          schema: { type: string, format: date-time }
+        - name: modifiedAfter
+          in: query
+          schema: { type: string, format: date-time }
+        - name: modifiedBefore
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/PaginatedMeta"
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: "#/components/schemas/Shortcut" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Shortcuts]
+      summary: Создать короткую ссылку
+      description: >
+        `compression=full` — авто-код (Base62 от UUID); `compression=plain` — свой код
+        (`[A-Za-z0-9_-]{1,64}`). Требует свободного лимита по тарифу.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ShortcutInput" }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Shortcut" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+        "422": { $ref: "#/components/responses/Unprocessable" }
+
+  /api/shortcuts/{id}:
+    parameters:
+      - $ref: "#/components/parameters/IdPath"
+    get:
+      tags: [Shortcuts]
+      summary: Получить ссылку по id
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Shortcut" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Shortcuts]
+      summary: Обновить ссылку
+      description: >
+        Частичное обновление. Поля: `title`, `target`/`target_url`, `description`, `campaignId`,
+        `utm`, `tags`, `channel`, `expiresAt`, `status` (active|inactive|blocked, admin для blocked),
+        `reserveUrl` (для inactive), `blockReason` (для blocked).
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/ShortcutUpdate" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Shortcut" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Shortcuts]
+      summary: Удалить ссылку (soft delete)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { ok: { type: boolean, example: true } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/shortcuts/{id}/status:
+    parameters:
+      - $ref: "#/components/parameters/IdPath"
+    patch:
+      tags: [Shortcuts]
+      summary: Изменить статус ссылки
+      description: "Удобный эндпоинт для активации/деактивации. `status=inactive` допускает `reserveUrl`."
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [active, inactive] }
+                reserveUrl: { type: string, format: uri }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Shortcut" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/shortcuts/{code}/claim:
+    parameters:
+      - $ref: "#/components/parameters/CodePath"
+    post:
+      tags: [Shortcuts]
+      summary: Привязать гостевую ссылку к аккаунту
+      description: >
+        Забирает публичную ссылку (созданную без аккаунта) в текущий аккаунт.
+        Требует свободного лимита ссылок.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Shortcut" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/tags:
+    get:
+      tags: [Tags]
+      summary: Список тегов пользователя
+      parameters:
+        - name: campaignId
+          in: query
+          schema: { type: string }
+        - name: campaign_id
+          in: query
+          schema: { type: string }
+        - name: showHidden
+          in: query
+          schema: { type: boolean, default: true }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/Tag" }
+                  meta: { $ref: "#/components/schemas/MetaCount" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  # ─────────────────────────── Campaigns ───────────────────────────
+  /api/campaigns:
+    get:
+      tags: [Campaigns]
+      summary: Список кампаний пользователя
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+        - name: createdAfter
+          in: query
+          schema: { type: string, format: date-time }
+        - name: createdBefore
+          in: query
+          schema: { type: string, format: date-time }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/PaginatedMeta"
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: "#/components/schemas/Campaign" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Campaigns]
+      summary: Создать кампанию
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CampaignInput" }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Campaign" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/campaigns/{id}:
+    parameters:
+      - $ref: "#/components/parameters/IdPath"
+    get:
+      tags: [Campaigns]
+      summary: Получить кампанию
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Campaign" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    patch:
+      tags: [Campaigns]
+      summary: Обновить кампанию
+      description: "Поля: `name`/`title`, `description`, `tags`, `utm`, `startsAt`, `endsAt`."
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/CampaignInput" }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Campaign" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Campaigns]
+      summary: Удалить кампанию (soft delete, отвязывает ссылки)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { ok: { type: boolean, example: true } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/campaigns/{id}/shortcuts:
+    parameters:
+      - $ref: "#/components/parameters/IdPath"
+    get:
+      tags: [Campaigns]
+      summary: Ссылки кампании
+      parameters:
+        - $ref: "#/components/parameters/Page"
+        - $ref: "#/components/parameters/PerPage"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/PaginatedMeta"
+                  - type: object
+                    properties:
+                      items:
+                        type: array
+                        items: { $ref: "#/components/schemas/Shortcut" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+    post:
+      tags: [Campaigns]
+      summary: Привязать ссылку к кампании
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [shortcutId]
+              properties:
+                shortcutId: { type: string, format: uuid }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/Shortcut" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/campaigns/{id}/shortcuts/{shortcutId}:
+    parameters:
+      - $ref: "#/components/parameters/IdPath"
+      - $ref: "#/components/parameters/ShortcutIdPath"
+    delete:
+      tags: [Campaigns]
+      summary: Отвязать ссылку от кампании
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { ok: { type: boolean, example: true } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ─────────────────────────── Stats ───────────────────────────
+  /api/stats:
+    get:
+      tags: [Stats]
+      summary: Статистика переходов по аккаунту
+      parameters:
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/Days"
+        - $ref: "#/components/parameters/Granularity"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatsReport" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/stats/shortcuts/{id}:
+    parameters:
+      - $ref: "#/components/parameters/IdPath"
+    get:
+      tags: [Stats]
+      summary: Статистика по ссылке
+      parameters:
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/Days"
+        - $ref: "#/components/parameters/Granularity"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatsReport" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/stats/shortcuts/{id}/export:
+    parameters:
+      - $ref: "#/components/parameters/IdPath"
+    get:
+      tags: [Stats]
+      summary: Экспорт отчёта по ссылке
+      description: >
+        Возвращает файл (CSV по умолчанию, XLSX при `format=xlsx`) с заголовком
+        `Content-Disposition: attachment`.
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [csv, xlsx], default: csv }
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/Days"
+        - $ref: "#/components/parameters/Granularity"
+      responses:
+        "200":
+          description: File download
+          content:
+            text/csv:
+              schema: { type: string }
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/stats/campaigns/{id}:
+    parameters:
+      - $ref: "#/components/parameters/IdPath"
+    get:
+      tags: [Stats]
+      summary: Статистика по кампании
+      parameters:
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/Days"
+        - $ref: "#/components/parameters/Granularity"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/StatsReport" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/stats/campaigns/{id}/export:
+    parameters:
+      - $ref: "#/components/parameters/IdPath"
+    get:
+      tags: [Stats]
+      summary: Экспорт отчёта по кампании
+      parameters:
+        - name: format
+          in: query
+          schema: { type: string, enum: [csv, xlsx], default: csv }
+        - $ref: "#/components/parameters/DateFrom"
+        - $ref: "#/components/parameters/DateTo"
+        - $ref: "#/components/parameters/Days"
+        - $ref: "#/components/parameters/Granularity"
+      responses:
+        "200":
+          description: File download
+          content:
+            text/csv:
+              schema: { type: string }
+            application/vnd.openxmlformats-officedocument.spreadsheetml.sheet:
+              schema: { type: string, format: binary }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ─────────────────────────── UrlCheck / Blacklist ───────────────────────────
+  /api/url-check:
+    post:
+      tags: [UrlCheck]
+      summary: Проверить URL на безопасность
+      description: >
+        Быстрая проверка: чёрный список, подозрительные домены коротких ссылок, «свой» хост,
+        внутренние IP. Возвращает `threatLevel` (safe|suspicious|blocked|invalid) и `score`.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [url]
+              properties:
+                url: { type: string, format: uri }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/UrlCheckResult" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+
+  /api/blacklist:
+    get:
+      tags: [Blacklist]
+      summary: Чёрный список доменов
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/BlacklistEntry" }
+                  meta: { $ref: "#/components/schemas/MetaCount" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Blacklist]
+      summary: Добавить домен в чёрный список (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [domain]
+              properties:
+                domain: { type: string, example: "evil.example" }
+                reason: { type: string }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/BlacklistEntry" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/blacklist/{id}:
+    parameters:
+      - $ref: "#/components/parameters/IdPath"
+    delete:
+      tags: [Blacklist]
+      summary: Удалить запись чёрного списка (admin)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { ok: { type: boolean, example: true } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ─────────────────────────── Whitelist ───────────────────────────
+  /api/whitelist:
+    get:
+      tags: [Whitelist]
+      summary: Белый список шаблонов/доменов
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: "#/components/schemas/WhitelistEntry" }
+                  meta: { $ref: "#/components/schemas/MetaCount" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [Whitelist]
+      summary: Добавить шаблон в белый список (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [pattern]
+              properties:
+                pattern: { type: string, example: "*.example.com" }
+                reason: { type: string }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WhitelistEntry" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "409": { $ref: "#/components/responses/Conflict" }
+
+  /api/whitelist/{id}:
+    parameters:
+      - $ref: "#/components/parameters/IdPath"
+    delete:
+      tags: [Whitelist]
+      summary: Удалить запись белого списка (admin)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { ok: { type: boolean, example: true } } }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  # ─────────────────────────── RfBanned ───────────────────────────
+  /api/rf-banned:
+    get:
+      tags: [RfBanned]
+      summary: Реестр запрещённых ресурсов РФ (недавние записи)
+      parameters:
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RfBannedList" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+    post:
+      tags: [RfBanned]
+      summary: Добавить запись в реестр РФ (admin)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [value]
+              properties:
+                type: { type: string, enum: [domain, url, ip], default: domain }
+                value: { type: string }
+                comment: { type: string }
+      responses:
+        "201":
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/RfBannedEntry" }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  /api/rf-banned/stats:
+    get:
+      tags: [RfBanned]
+      summary: Статистика реестра РФ
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true, description: "Счётчики реестра (зависит от реализации)." }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+
+  /api/rf-banned/{id}:
+    parameters:
+      - $ref: "#/components/parameters/IdPath"
+    delete:
+      tags: [RfBanned]
+      summary: Удалить запись реестра РФ (admin)
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { ok: { type: boolean, example: true } } }
+        "400": { $ref: "#/components/responses/BadRequest" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+
+  /api/rf-banned/sync:
+    post:
+      tags: [RfBanned]
+      summary: Ручная синхронизация реестра РФ (admin)
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                url: { type: string, format: uri, description: "URL зеркала реестра (опционально)." }
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, additionalProperties: true }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+
+  # ─────────────────────────── Web redirect ───────────────────────────
+  /s/{code}:
+    get:
+      tags: [Web]
+      summary: Публичный редирект короткой ссылки
+      description: >
+        Не JSON API. Отдаёт `302` на целевой URL (с учётом статуса ссылки, reserve_url и проверок
+        безопасности) либо `303` на страницу ошибки `/links/errors/{not-found|blocked|inactive}`.
+        Ставит/обновляет cookie `rsv_vid` (аналитика, path=/s/).
+      security: []
+      parameters:
+        - $ref: "#/components/parameters/CodePath"
+      responses:
+        "302":
+          description: Redirect to target
+          headers:
+            Location:
+              schema: { type: string, format: uri }
+        "303":
+          description: Redirect to error page
+          headers:
+            Location:
+              schema: { type: string }
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: "JWT-токен, выданный `/api/auth/login` или `/api/auth/verify-email`. Подпись HS256, TTL — `JWT_TTL_SECONDS`."
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: omni_access_token
+      description: "Cookie с JWT. Устанавливается автоматически при логине; фронтенду достаточно отправлять `credentials: 'include'`."
+
+  parameters:
+    IdPath:
+      name: id
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+      description: "UUID записи (ссылки/кампании/чёрного списка и т.п.)."
+    ShortcutIdPath:
+      name: shortcutId
+      in: path
+      required: true
+      schema: { type: string, format: uuid }
+    CodePath:
+      name: code
+      in: path
+      required: true
+      schema: { type: string, pattern: "^[0-9A-Za-z_-]{1,64}$" }
+      description: "Короткий код ссылки (Base62 или заданный вручную)."
+    Page:
+      name: page
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 10000, default: 1 }
+    PerPage:
+      name: perPage
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 200, default: 50 }
+      description: "Также принимается `per_page`."
+    DateFrom:
+      name: dateFrom
+      in: query
+      schema: { type: string, format: date-time }
+      description: "Начало периода отчёта (ISO 8601). Также `date_from`."
+    DateTo:
+      name: dateTo
+      in: query
+      schema: { type: string, format: date-time }
+      description: "Конец периода отчёта (ISO 8601). Также `date_to`."
+    Days:
+      name: days
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 366 }
+      description: "Размер окна в днях от `dateTo` (по умолчанию `CLICK_STATS_DEFAULT_DAYS`, обычно 30)."
+    Granularity:
+      name: granularity
+      in: query
+      schema: { type: string, enum: [day, hour], default: day }
+    CronKeyQuery:
+      name: key
+      in: query
+      schema: { type: string }
+      description: "Секрет `CRON_SECRET_KEY` (альтернатива заголовку `X-Cron-Key`)."
+
+  responses:
+    BadRequest:
+      description: Ошибка валидации/формата запроса (400)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: { code: VALIDATION_ERROR, message: "Укажите корректный e-mail" } }
+    Unauthorized:
+      description: Отсутствует или неверный токен (401)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: { code: UNAUTHORIZED, message: "Токен авторизации отсутствует" } }
+    Forbidden:
+      description: Недостаточно прав, лимит тарифа или email не подтверждён (403)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    NotFound:
+      description: Ресурс не найден (404)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+          example: { error: { code: SHORTCUT_NOT_FOUND, message: "Короткая ссылка не найдена" } }
+    Conflict:
+      description: Конфликт уникальности (409)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    Unprocessable:
+      description: URL заблокирован/невалиден (422)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    TooManyRequests:
+      description: Превышен rate limit (429)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+    InternalError:
+      description: Внутренняя ошибка сервера (500)
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/Error" }
+
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, example: VALIDATION_ERROR }
+            message: { type: string }
+            details: { type: object, additionalProperties: true }
+
+    MetaCount:
+      type: object
+      properties:
+        total: { type: integer, example: 12 }
+        count: { type: integer, example: 12 }
+
+    PaginatedMeta:
+      type: object
+      properties:
+        meta:
+          type: object
+          properties:
+            total: { type: integer }
+            count: { type: integer }
+            page: { type: integer }
+            perPage: { type: integer }
+
+    Info:
+      type: object
+      properties:
+        version: { type: string, example: "1.0.0" }
+        status: { type: string, example: ok }
+        db: { type: string, example: connected }
+
+    User:
+      type: object
+      properties:
+        userId: { type: string, format: uuid }
+        login: { type: string, format: email }
+        role: { type: string, enum: [user, admin] }
+        isVerified: { type: boolean }
+        firstName: { type: string, nullable: true }
+        lastName: { type: string, nullable: true }
+
+    AuthToken:
+      type: object
+      properties:
+        accessToken: { type: string, description: "JWT (HS256)." }
+        user: { $ref: "#/components/schemas/User" }
+
+    VerificationRequired:
+      type: object
+      properties:
+        status: { type: string, example: verification_required }
+        verificationRequired: { type: boolean, example: true }
+        email: { type: string, format: email }
+        message: { type: string }
+        expiresInSeconds: { type: integer, example: 1800 }
+        debugCode: { type: string, description: "Только при включённом `APP_DEBUG`." }
+
+    Profile:
+      type: object
+      properties:
+        userId: { type: string, format: uuid }
+        login: { type: string, format: email }
+        role: { type: string }
+        firstName: { type: string, nullable: true }
+        lastName: { type: string, nullable: true }
+        phone: { type: string, nullable: true }
+        email: { type: string, nullable: true, description: "Контактный email (contact_email)." }
+        position: { type: string, nullable: true }
+        settings: { type: object, nullable: true, additionalProperties: true }
+        createdAt: { type: string, format: date-time, nullable: true }
+        modifiedAt: { type: string, format: date-time, nullable: true }
+        limits: { $ref: "#/components/schemas/Limits", nullable: true }
+
+    Limits:
+      type: object
+      properties:
+        plan: { type: string, example: free }
+        shortcuts:
+          type: object
+          properties:
+            used: { type: integer }
+            max: { type: integer }
+            remaining: { type: integer }
+            isReached: { type: boolean }
+        campaigns:
+          type: object
+          properties:
+            used: { type: integer }
+            max: { type: integer }
+            remaining: { type: integer }
+            isReached: { type: boolean }
+
+    Tag:
+      type: object
+      properties:
+        name: { type: string }
+        count: { type: integer, description: "Число ссылок с этим тегом." }
+
+    Shortcut:
+      type: object
+      properties:
+        shortcutId: { type: string, format: uuid }
+        title: { type: string }
+        target: { type: string, format: uri, description: "Исходный URL." }
+        target_url: { type: string, format: uri, description: "Дубликат `target`." }
+        description: { type: string, nullable: true }
+        shortUrl: { type: string, format: uri, description: "Полный короткий URL (например, https://omni.рус/s/Ab3x...)." }
+        shortcut: { type: string, description: "Короткий код." }
+        status: { type: string, enum: [active, inactive, blocked] }
+        blockReason: { type: string, nullable: true }
+        reserveUrl: { type: string, format: uri, nullable: true, description: "Резервный URL для статуса inactive." }
+        clicksCount: { type: integer, example: 0 }
+        tags: { type: array, items: { type: string } }
+        campaignId: { type: string, format: uuid, nullable: true }
+        campaign: { type: string, nullable: true, description: "Название кампании." }
+        utm: { type: object, nullable: true, additionalProperties: { type: string }, description: "UTM-параметры (например {utm_source, utm_medium, utm_campaign})." }
+        channel: { type: string, nullable: true }
+        source: { type: string, enum: [account, public], example: account }
+        compression: { type: string, enum: [full, plain], example: full }
+        expiresAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time, nullable: true }
+        modifiedAt: { type: string, format: date-time, nullable: true }
+
+    ShortcutInput:
+      type: object
+      required: [title, target]
+      properties:
+        title: { type: string, minLength: 1, maxLength: 255, example: "Мой сайт" }
+        target:
+          type: string
+          format: uri
+          description: "Исходный URL (алиас `target_url`)."
+        target_url: { type: string, format: uri }
+        compression: { type: string, enum: [full, plain], default: full }
+        shortcut: { type: string, pattern: "^[0-9A-Za-z_-]{1,64}$", description: "Обязателен при compression=plain." }
+        campaignId: { type: string, format: uuid, nullable: true }
+        description: { type: string, nullable: true }
+        tags: { type: array, items: { type: string }, description: "Список тегов (нормализуются: нижний регистр, trim)." }
+        utm: { type: object, additionalProperties: { type: string }, description: "UTM-параметры (пустой объект — очистить)." }
+        channel: { type: string, maxLength: 64, nullable: true }
+        expiresAt: { type: string, format: date-time, nullable: true, description: "ISO 8601 дата истечения (null — без срока)." }
+
+    ShortcutUpdate:
+      type: object
+      properties:
+        title: { type: string, maxLength: 255 }
+        target: { type: string, format: uri }
+        target_url: { type: string, format: uri }
+        description: { type: string, nullable: true }
+        campaignId: { type: string, format: uuid, nullable: true, description: "null/'' — отвязать от кампании." }
+        utm: { type: object, additionalProperties: { type: string }, nullable: true }
+        tags: { type: array, items: { type: string } }
+        channel: { type: string, maxLength: 64, nullable: true }
+        expiresAt: { type: string, format: date-time, nullable: true }
+        status: { type: string, enum: [active, inactive, blocked], description: "`blocked` — только admin (требуется `blockReason`)." }
+        reserveUrl: { type: string, format: uri, nullable: true, description: "Для status=inactive." }
+        blockReason: { type: string, maxLength: 500, description: "Для status=blocked (admin)." }
+
+    GuestShortcut:
+      type: object
+      properties:
+        shortcutId: { type: string, format: uuid }
+        shortcut: { type: string }
+        shortUrl: { type: string, format: uri }
+        originalUrl: { type: string, format: uri }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time, nullable: true }
+        isSecure: { type: boolean }
+        securityScore: { type: integer, example: 100 }
+
+    QrMeta:
+      type: object
+      properties:
+        shortcut: { type: string }
+        shortUrl: { type: string, format: uri }
+        qrImageUrl: { type: string, example: "/api/public/qr/Ab3x/image" }
+
+    FeedbackInput:
+      type: object
+      required: [email, message]
+      properties:
+        email: { type: string, format: email }
+        message: { type: string, minLength: 10, maxLength: 5000 }
+        category: { type: string, enum: [question, suggestion, complaint], default: question }
+        name: { type: string, maxLength: 100, nullable: true }
+        subject: { type: string, maxLength: 150, nullable: true }
+
+    Campaign:
+      type: object
+      properties:
+        campaignId: { type: string, format: uuid }
+        name: { type: string }
+        description: { type: string, nullable: true }
+        tags: { type: array, items: { type: string } }
+        utm: { type: object, nullable: true, additionalProperties: { type: string } }
+        startsAt: { type: string, format: date-time, nullable: true }
+        endsAt: { type: string, format: date-time, nullable: true }
+        linksCount: { type: integer, example: 0, description: "Число активных ссылок в кампании." }
+        totalClicks: { type: integer, example: 0 }
+        createdAt: { type: string, format: date-time, nullable: true }
+        modifiedAt: { type: string, format: date-time, nullable: true }
+
+    CampaignInput:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 255, description: "Также принимается `title`." }
+        title: { type: string, minLength: 1, maxLength: 255 }
+        description: { type: string, nullable: true }
+        tags: { type: array, items: { type: string } }
+        utm: { type: object, additionalProperties: { type: string }, nullable: true }
+        startsAt: { type: string, format: date-time, nullable: true }
+        endsAt: { type: string, format: date-time, nullable: true }
+
+    UrlCheckResult:
+      type: object
+      properties:
+        url: { type: string, format: uri }
+        threatLevel: { type: string, enum: [safe, suspicious, blocked, invalid] }
+        isSafe: { type: boolean }
+        isSuspicious: { type: boolean }
+        isBlocked: { type: boolean }
+        isInvalid: { type: boolean }
+        reasons: { type: array, items: { type: string } }
+        recommendations: { type: array, items: { type: string } }
+        score: { type: integer, minimum: 0, maximum: 100, example: 100, description: "100 — безопасно, 50 — подозрительно, 0 — заблокировано/невалидно." }
+        checkedBy: { type: string, example: "Комплексная система безопасности омни.рус" }
+        timestamp: { type: string, format: date-time }
+        error: { type: string, nullable: true }
+
+    BlacklistEntry:
+      type: object
+      properties:
+        entryId: { type: string, format: uuid }
+        domain: { type: string }
+        reason: { type: string, nullable: true }
+        createdAt: { type: string, format: date-time }
+
+    WhitelistEntry:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        pattern: { type: string, example: "*.example.com" }
+        reason: { type: string, nullable: true }
+        createdBy: { type: string, format: uuid, nullable: true }
+        createdAt: { type: string, format: date-time }
+
+    RfBannedEntry:
+      type: object
+      properties:
+        id: { type: integer, example: 42 }
+        type: { type: string, enum: [domain, url, ip] }
+        value: { type: string }
+        comment: { type: string, nullable: true }
+        source: { type: string, example: manual }
+        createdAt: { type: string, format: date-time }
+
+    RfBannedList:
+      type: object
+      properties:
+        items:
+          type: array
+          items: { $ref: "#/components/schemas/RfBannedEntry" }
+        stats: { type: object, additionalProperties: true, description: "Счётчики реестра (общее число записей, по типам и т.п.)." }
+
+    StatsReport:
+      type: object
+      properties:
+        dateFrom: { type: string, format: date-time }
+        dateTo: { type: string, format: date-time }
+        granularity: { type: string, enum: [day, hour] }
+        total: { type: integer, description: "Всего переходов за период." }
+        unique: { type: integer, description: "Уникальных переходов (по visitor id)." }
+        linksCount: { type: integer, nullable: true, description: "Только для кампаний — число активных ссылок." }
+        series:
+          type: array
+          items:
+            type: object
+            properties:
+              period: { type: string, example: "2026-11-28" }
+              clicks: { type: integer }
+              uniqueVisitors: { type: integer }
+        byDay:
+          type: array
+          description: "Только при granularity=day."
+          items:
+            type: object
+            properties:
+              date: { type: string, example: "2026-11-28" }
+              value: { type: integer }
+        shortcuts:
+          type: array
+          description: "Разбивка по ссылкам (для аккаунтных/кампания-отчётов)."
+          items:
+            type: object
+            properties:
+              shortcut: { type: string }
+              clicks: { type: integer }
+              uniqueVisitors: { type: integer }
+              share: { type: number, description: "Доля от общего числа переходов." }
+
+x-tagGroups:
+  - name: Основной API
+    tags: [Auth, Profile, Shortcuts, Tags, Campaigns, Stats]
+  - name: Безопасность и модерация
+    tags: [UrlCheck, Blacklist, Whitelist, RfBanned]
+  - name: Публичные и служебные
+    tags: [Public, Feedback, System, Web]

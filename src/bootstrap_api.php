@@ -8,6 +8,7 @@ use App\Config;
 use App\Controllers\AuthController;
 use App\Controllers\CampaignController;
 use App\Controllers\CronController;
+use App\Controllers\DocsController;
 use App\Controllers\FeedbackController;
 use App\Controllers\InfoController;
 use App\Controllers\ProfileController;
@@ -140,6 +141,11 @@ try {
     $feedbackRl = [$rateLimit->limit('feedback', $config->getInt('RATE_LIMIT_FEEDBACK_PER_MIN', 10), 60)];
 
     $router = new Router();
+
+    // Документация Swagger UI (публичная, без авторизации)
+    $docsCtrl = new DocsController();
+    $router->add('GET', '/docs', [$docsCtrl, 'ui']);
+    $router->add('GET', '/docs/openapi.yaml', [$docsCtrl, 'spec']);
 
     // Служебные и cron
     $router->add('GET', '/info', [$infoCtrl, 'info']);
